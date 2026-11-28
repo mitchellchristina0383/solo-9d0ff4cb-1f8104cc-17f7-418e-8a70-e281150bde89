@@ -1,0 +1,15 @@
+services:
+  inference:
+    build: .
+    image: resumable-inference:latest
+    ports:
+      - "8000:8000"
+    environment:
+      # Simulated per-token inference latency (ms); makes pause/resume observable.
+      TOKEN_DELAY_MS: "100"
+      # Default per-request cap on unacknowledged tokens.
+      DEFAULT_WINDOW: "16"
+      MAX_WINDOW: "1024"
+      MAX_TOKENS_CAP: "4096"
+      MAX_SESSIONS: "128"
+    restart: unless-stopped
