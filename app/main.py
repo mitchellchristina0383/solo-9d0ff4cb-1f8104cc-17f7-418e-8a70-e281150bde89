@@ -15,6 +15,7 @@ affecting other requests.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from contextlib import asynccontextmanager
 
@@ -28,8 +29,27 @@ from .schemas import (
     SessionState,
     TokensResponse,
 )
-from .session import AckOutOfRange, SessionManager
+from .session import AckOutOfRange, SessionClosed, SessionManager
 from .settings import Settings
+
+# De-facto status (nginx) for "client went away before we answered".
+CLIENT_CLOSED_REQUEST = 499
+
+
+async def _wait_for_disconnect(request: Request) -> None:
+    """Block until the ASGI server reports the client disconnected.
+
+    Consumes messages from the receive channel; safe here because the
+    tokens endpoint never reads a request body.
+    """
+    try:
+        while True:
+            message = await request.receive()
+            if message["type"] == "http.disconnect":
+                return
+    except Exception:
+        # A broken receive channel means the client is effectively gone.
+        return
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -131,8 +151,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "/v1/generations/{request_id}/tokens",
         response_model=TokensResponse,
         summary="Read tokens from the first unacknowledged position",
+        responses={
+            CLIENT_CLOSED_REQUEST: {
+                "description": "Client disconnected while the read was still "
+                "waiting for tokens; the read was aborted without advancing "
+                "returned_seq."
+            },
+        },
     )
     async def read_tokens(
+        request: Request,
         request_id: str,
         wait: float = Query(
             default=0.0,
@@ -142,7 +170,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ),
     ):
         session = get_session(request_id)
-        return await session.read(wait=wait)
+        read_task = asyncio.create_task(session.read(wait=wait))
+        disconnect_task = asyncio.create_task(_wait_for_disconnect(request))
+        try:
+            done, _ = await asyncio.wait(
+                {read_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if read_task in done:
+                # The read finished (or failed) before any disconnect.
+                try:
+                    return read_task.result()
+                except SessionClosed as exc:
+                    # The session was deleted while this read was waiting.
+                    # 404 even if the same request_id has since been
+                    # re-created: this read belonged to the old session.
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"unknown request_id: {request_id}",
+                    ) from exc
+            # The client disconnected while the read was still waiting for
+            # tokens: abort it so returned_seq is not advanced for tokens
+            # the client will never receive.  Generation and other readers
+            # of this session are unaffected.
+            read_task.cancel()
+            try:
+                await read_task
+            except (asyncio.CancelledError, SessionClosed):
+                # CancelledError: aborted while waiting, nothing was marked
+                # returned.  SessionClosed: the session was deleted at the
+                # same moment; the client is gone either way.
+                pass
+            return Response(status_code=CLIENT_CLOSED_REQUEST)
+        finally:
+            for task in (read_task, disconnect_task):
+                if not task.done():
+                    task.cancel()
 
     @app.post(
         "/v1/generations/{request_id}/ack",

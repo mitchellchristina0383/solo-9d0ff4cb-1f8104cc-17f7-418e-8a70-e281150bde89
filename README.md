@@ -25,9 +25,9 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 |---|---|---|
 | POST | `/v1/generations` | 创建会话（幂等）。客户端可自带 `request_id`；同 id 同参数重复创建返回原会话（重连重挂），同 id 不同参数返回 409 |
 | GET | `/v1/generations/{id}` | 查看进度：`generated_seq / returned_seq / acked_seq / unacked / status` |
-| GET | `/v1/generations/{id}/tokens?wait=N` | 从**首个未确认词元**开始按序返回；`wait>0` 时长轮询 |
+| GET | `/v1/generations/{id}/tokens?wait=N` | 从**首个未确认词元**开始按序返回；`wait>0` 时长轮询。等待期间客户端断线 → 本次读取立即中止（499），`returned_seq` 不前进 |
 | POST | `/v1/generations/{id}/ack` | 累计确认 `{upto_seq}`；重复/过期确认是幂等 no-op；越过已返回范围返回 409 |
-| DELETE | `/v1/generations/{id}` | 取消会话 |
+| DELETE | `/v1/generations/{id}` | 取消会话；仍在等待词元的读取立即收到 404（即使之后用同一 `request_id` 重建，旧读也仍是 404） |
 
 ### 序号与确认语义
 
@@ -35,6 +35,10 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
   `acked_seq ≤ returned_seq ≤ generated_seq ≤ max_tokens`
 - **读**：返回 `[acked_seq+1, generated_seq]`，并把 `returned_seq` 推进到 `generated_seq`。
   未确认的词元会在下次读取时原样重发 —— 这就是断线重连的恢复机制。
+  长轮询等待期间客户端断线的，本次读取立即中止（499），`returned_seq` **不**前进：
+  没送出去的词元不会被记为已返回，下次读取照常重发。同一会话的其他读取与推理不受影响。
+- **删**：删除会话会立即唤醒仍在等待词元的读取并返回 404（而不是拖到长轮询超时再返回 200）。
+  该信号绑定在旧会话对象上：随后用同一 `request_id` 重建会话，旧读依旧 404，新会话从 seq 1 重新开始。
 - **确认**：`upto_seq ≤ acked_seq` → 200 no-op（沿用当前进度）；
   `acked_seq < upto_seq ≤ returned_seq` → 推进；
   `upto_seq > returned_seq` → 409 拒绝。

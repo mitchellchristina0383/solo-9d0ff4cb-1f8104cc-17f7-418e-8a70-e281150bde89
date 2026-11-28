@@ -35,6 +35,19 @@ class AckOutOfRange(Exception):
         )
 
 
+class SessionClosed(Exception):
+    """The session was deleted while a read was still waiting for tokens.
+
+    Raised on the Session *object*, not the request_id: a client that
+    re-creates the same request_id gets a fresh Session, and reads still
+    pending on the old object keep failing with SessionClosed.
+    """
+
+    def __init__(self, request_id: str) -> None:
+        self.request_id = request_id
+        super().__init__(f"session {request_id!r} was deleted")
+
+
 class Session:
     def __init__(
         self,
@@ -54,6 +67,7 @@ class Session:
         self._acked = 0
         self._returned = 0
         self._done = False
+        self._closed = False
         self._token_delay = token_delay
         self._stream = model.stream(prompt)
         self._cond = asyncio.Condition()
@@ -131,18 +145,30 @@ class Session:
 
         With wait > 0, long-poll until at least one unacknowledged token is
         available (or generation finished), up to `wait` seconds.
+
+        Raises SessionClosed if the session is deleted before or during the
+        wait.  Cancelling this coroutine while it is waiting (e.g. because
+        the client disconnected) is safe: `returned_seq` is only advanced
+        after the wait, with no await points in between, so an aborted read
+        never marks undelivered tokens as returned.
         """
         async with self._cond:
+            if self._closed:
+                raise SessionClosed(self.request_id)
             if wait > 0 and self.generated_seq == self._acked and not self._done:
                 try:
                     await asyncio.wait_for(
                         self._cond.wait_for(
-                            lambda: self.generated_seq > self._acked or self._done
+                            lambda: self.generated_seq > self._acked
+                            or self._done
+                            or self._closed
                         ),
                         timeout=wait,
                     )
                 except TimeoutError:
                     pass
+            if self._closed:
+                raise SessionClosed(self.request_id)
             start = self._acked + 1
             end = self.generated_seq
             if end > self._returned:
@@ -181,6 +207,13 @@ class Session:
             }
 
     async def close(self) -> None:
+        # Wake pending readers first so they fail fast with SessionClosed
+        # (the endpoint maps that to 404) instead of lingering until their
+        # long-poll timeout.  This Session object is never reused — a client
+        # that re-creates the same request_id gets a fresh Session.
+        async with self._cond:
+            self._closed = True
+            self._cond.notify_all()
         self._task.cancel()
         try:
             await self._task
